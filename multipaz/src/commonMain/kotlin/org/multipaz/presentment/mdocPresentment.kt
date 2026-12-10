@@ -1,5 +1,7 @@
 package org.multipaz.presentment
 
+import org.multipaz.mdoc.zkp.ZkProofInputProvider
+
 import kotlinx.coroutines.withContext
 import kotlinx.io.bytestring.ByteString
 import kotlinx.io.bytestring.decodeToString
@@ -389,6 +391,22 @@ internal suspend fun mdocPresentmentGenerateResponseInternal(
 
             val zkRequired = docRequest.docRequestInfo?.zkRequest?.zkRequired == true ||
                 docRequest.docRequestInfo?.docFormat == "mso_mdoc_zk"
+            val hasPendingPredicates =
+                match.claims.values.any {
+                    it is org.multipaz.claim.MdocClaim &&
+                        it.pendingZkPredicate
+                }
+
+            if (hasPendingPredicates &&
+                (!zkRequired ||
+                    zkSystemMatch !is ZkProofInputProvider ||
+                    zkSystemSpec == null)
+            ) {
+                throw Iso18015ResponseException(
+                    "Pending predicates require a private-input ZK system"
+                )
+            }
+
             if (zkRequired && (zkSystemMatch == null || zkSystemSpec == null)) {
                 throw Iso18015ResponseException(
                     "ZK proof is required by DocRequest ${docRequest.docRequestId} but no compatible ZkSystemSpec was found"
@@ -414,17 +432,48 @@ internal suspend fun mdocPresentmentGenerateResponseInternal(
 
             when (match.credential) {
                 is MdocCredential -> {
+                    val originalClaims =
+                        effectiveRequestedClaims
+                            .filterIsInstance<MdocRequestedClaim>()
+
+                    val privateInputProvider =
+                        zkSystemMatch as? ZkProofInputProvider
+
+                    if (privateInputProvider != null) {
+                        require(zkRequired) {
+                            "Private proof inputs require mandatory ZK"
+                        }
+                    }
+
+                    val privateProofClaims =
+                        privateInputProvider?.getPrivateProofInputClaims(
+                            zkSystemSpec = checkNotNull(zkSystemSpec),
+                            requestedClaims = originalClaims
+                        )
+
                     val document = MdocDocument.fromPresentment(
                         sessionTranscript = sessionTranscriptToUse,
-                        eReaderKey = if (docRequest.docRequestInfo?.docResponseEncryption != null) null else eReaderKey,
+                        eReaderKey =
+                            if (privateInputProvider != null ||
+                                docRequest.docRequestInfo
+                                    ?.docResponseEncryption != null
+                            ) {
+                                null
+                            } else {
+                                eReaderKey
+                            },
                         credential = match.credential,
-                        requestedClaims = effectiveRequestedClaims.filterIsInstance<MdocRequestedClaim>(),
+                        requestedClaims = privateProofClaims ?: originalClaims,
+                        iso18013AgeOverSubstitution = privateProofClaims == null,
                         deviceNamespaces = computeDeviceNamespaces(match, faceMatchedCredentials),
                         errors = mapOf(),
                         docRequestIds = docRequestIds,
                     )
 
                     if (zkSystemMatch != null) {
+                        if (Logger.isDebugEnabled && privateInputProvider == null) {
+                            Logger.dCbor(TAG, "Generating ZKP proof for document", document.toDataItem())
+                        }
                         val zkDocument = zkSystemMatch.generateProof(
                             zkSystemSpec = zkSystemSpec!!,
                             document = document,

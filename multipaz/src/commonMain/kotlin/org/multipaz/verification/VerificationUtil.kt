@@ -61,6 +61,8 @@ import org.multipaz.mdoc.util.isValidMdlAgeOverSubstitution
 import org.multipaz.mdoc.util.mdocVersionCompareTo
 import org.multipaz.mdoc.zkp.ProofVerificationFailureException
 import org.multipaz.mdoc.zkp.ZkSystemRepository
+import org.multipaz.mdoc.zkp.ZkProofInputProvider
+import org.multipaz.mdoc.zkp.ZkVerifiedPredicateProvider
 import org.multipaz.mdoc.zkp.ZkSystemSpec
 import org.multipaz.openid.OpenID4VP
 import org.multipaz.openid.dcql.DcqlQuery
@@ -1493,36 +1495,46 @@ object VerificationUtil {
                         return false
                     }
                 }
+                if (presentation.verifiedPredicates.isNotEmpty()) {
+
+                    // Private predicates must match exactly.
+                    // Ordinary age-attestation substitution does
+                    // not apply to a cryptographic predicate.
+
+                    if (!presentation.zkpUsed ||
+                        !presentation.keyBound ||
+                        presentation.docRequestIds != listOf(reqIndex)
+                    ) {
+                        return false
+                    }
+
+                    if (zkRequest?.zkRequired != true &&
+                        docFormat != "mso_mdoc_zk"
+                    ) {
+                        return false
+                    }
+
+                    val expectedPredicates =
+                        req.nameSpaces.flatMap { (namespace, elements) ->
+                            elements.keys.map { name ->
+                                VerifiedMdocPredicate(
+                                    docType = req.docType,
+                                    namespaceName = namespace,
+                                    dataElementName = name
+                                )
+                            }
+                        }
+
+                    return expectedPredicates.size == 1 &&
+                        presentation.verifiedPredicates ==
+                            expectedPredicates
+                }
+
                 val candidateClaims = presentation.issuerSignedClaims + presentation.deviceSignedClaims
                 fun hasElement(namespace: String, elementName: String): Boolean {
                     if (namespace == ISO_18013_TRANSACTION_DATA_NAMESPACE) {
                         return presentation.transactionData.any { it.type.identifier == elementName }
                     }
-                    // DOB interval verification satisfies only an
-                    // explicitly requested birth_date predicate.
-                    if (presentation.zkpUsed &&
-                        presentation.verifiedDobPredicates.isNotEmpty() &&
-                        namespace == "org.iso.18013.5.1" &&
-                        elementName == "birth_date" &&
-                        presentation.docType == "org.iso.18013.5.1.mDL"
-                    ) {
-                        val dobCircuitHash =
-                            "b603047bcc80a2cc2d4e7932852a60b41134ae87dfe10290655c4d6591c88926"
-
-                        val matchingSpecs = zkRequest?.systemSpecs.orEmpty().filter { spec ->
-                            spec.id == presentation.zkSystemSpecId &&
-                            spec.getParam<String>("circuit_hash") == dobCircuitHash
-                        }
-
-                        return matchingSpecs.size == 1 &&
-                            presentation.verifiedDobPredicates.any { predicate ->
-                                matchingSpecs.single().getParam<String>("dob_cutoff") ==
-                                    predicate.lowerBound &&
-                                matchingSpecs.single().getParam<String>("dob_earliest") ==
-                                    predicate.upperBound
-                            }
-                    }
-
                     if (isMdlAgeOverElement(presentation.docType, namespace, elementName)) {
                         return presentation.issuerSignedClaims.any { claim ->
                             if (claim.namespaceName != MDL_NAMESPACE) return@any false
@@ -1687,70 +1699,153 @@ object VerificationUtil {
                     }
                 }
             }
-            val requestZkSystemSpec = request?.docRequests
+            val requestSpecs = request?.docRequests
                 ?.mapNotNull { it.docRequestInfo?.zkRequest }
                 ?.flatMap { it.systemSpecs }
-                ?.find { it.id == zkDocument.documentData.zkSystemSpecId }
-            val zkSystemSpec = requestZkSystemSpec ?: zkSystemRepository?.getAllZkSystemSpecs()?.find {
-                it.id == zkDocument.documentData.zkSystemSpecId
-            } ?: throw IllegalStateException("Zk System '${zkDocument.documentData.zkSystemSpecId}' was not found.")
+                .orEmpty()
 
-            // DOB proof acceptance must be tied to the verifier's
-            // explicit DeviceRequest, never repository-only fallback.
-            val dobCircuitHash =
-                "b603047bcc80a2cc2d4e7932852a60b41134ae87dfe10290655c4d6591c88926"
-
-            val verifiedDobPredicates = if (
-                zkSystemSpec.getParam<String>("circuit_hash") == dobCircuitHash
-            ) {
-                val matchingRequests = request?.docRequests?.filter { docReq ->
-                    docReq.docType == "org.iso.18013.5.1.mDL" &&
-                    docReq.nameSpaces["org.iso.18013.5.1"]
-                        ?.containsKey("birth_date") == true &&
-                    docReq.docRequestInfo?.zkRequest?.systemSpecs?.any { spec ->
-                        spec.id == zkSystemSpec.id &&
-                        spec.getParam<String>("circuit_hash") == dobCircuitHash
-                    } == true &&
-                    (zkDocument.docRequestIds == null ||
-                        docReq.docRequestId in zkDocument.docRequestIds)
-                }.orEmpty()
-
-                if (matchingRequests.size != 1 ||
-                    requestZkSystemSpec == null
-                ) {
-                    throw ProofVerificationFailureException(
-                        "DOB proof requires exactly one matching verifier request"
-                    )
-                }
-
-                val lowerBound = requestZkSystemSpec.getParam<String>("dob_cutoff")
-                    ?: throw ProofVerificationFailureException(
-                        "DOB request is missing dob_cutoff"
-                    )
-
-                val upperBound = requestZkSystemSpec.getParam<String>("dob_earliest")
-                    ?: throw ProofVerificationFailureException(
-                        "DOB request is missing dob_earliest"
-                    )
-
-                listOf(
-                    VerifiedDobPredicate(
-                        lowerBound = lowerBound,
-                        upperBound = upperBound
-                    )
-                )
-            } else {
-                emptyList()
+            val privateInputSpecs = requestSpecs.filter {
+                val system = zkSystemRepository?.lookup(it.system)
+                system is ZkProofInputProvider ||
+                    system is ZkVerifiedPredicateProvider
             }
 
-            zkSystemRepository?.lookup(zkSystemSpec.system)
-                ?.verifyProof(
-                    zkDocument = zkDocument,
-                    zkSystemSpec = zkSystemSpec,
-                    sessionTranscript = sessionTranscript,
-                    atTime = now,
+            val privateInputRequested =
+                privateInputSpecs.isNotEmpty()
+
+            val zkSystemSpec = if (privateInputRequested) {
+
+                // Initial private-predicate profile:
+                // one original DocRequest and one specification.
+                require(request?.docRequests?.size == 1)
+
+                val spec = privateInputSpecs.single()
+
+                require(requestSpecs.size == 1)
+
+                require(
+                    spec.id ==
+                        zkDocument.documentData.zkSystemSpecId
                 )
-                ?: throw IllegalStateException("Zk System '${zkSystemSpec.system}' was not found.")
+
+                // No repository fallback for private predicates.
+                spec
+
+            } else {
+
+                requestSpecs.find {
+                    it.id == zkDocument.documentData.zkSystemSpecId
+                } ?: zkSystemRepository?.getAllZkSystemSpecs()?.find {
+                    it.id == zkDocument.documentData.zkSystemSpecId
+                } ?: throw IllegalStateException(
+                    "Zk System specification was not found"
+                )
+            }
+
+            val zkSystem =
+                zkSystemRepository?.lookup(zkSystemSpec.system)
+                    ?: throw IllegalStateException(
+                        "Zk System '${zkSystemSpec.system}' was not found."
+                    )
+
+            val verifiedPredicates =
+                if (privateInputRequested ||
+                    zkSystem is ZkProofInputProvider ||
+                    zkSystem is ZkVerifiedPredicateProvider
+                ) {
+
+                    require(privateInputRequested)
+
+                    require(
+                        zkSystem is ZkVerifiedPredicateProvider
+                    )
+
+                    val originalRequest = checkNotNull(request)
+                    val req = originalRequest.docRequests.single()
+                    val info = checkNotNull(req.docRequestInfo)
+
+                    require(
+                        zkDocument.docRequestIds == listOf(0)
+                    )
+
+                    require(
+                        req.docType ==
+                            zkDocument.documentData.docType
+                    )
+
+                    require(
+                        info.zkRequest?.zkRequired == true ||
+                            info.docFormat == "mso_mdoc_zk"
+                    )
+
+                    require(
+                        (info.docFormat ?: "mso_mdoc") in
+                            listOf("mso_mdoc", "mso_mdoc_zk")
+                    )
+
+                    require(
+                        info.alternativeDataElements.isNullOrEmpty()
+                    )
+
+                    require(info.transactionData?.data.isNullOrEmpty())
+                    require(info.docResponseEncryption == null)
+
+                    require(
+                        zkDocument.documentData.issuerSigned.isEmpty()
+                    )
+
+                    require(
+                        zkDocument.documentData.deviceSigned.isEmpty()
+                    )
+
+                    val requestedClaims = req.nameSpaces.flatMap {
+                        (namespace, elements) ->
+                        elements.map { (name, retain) ->
+                            MdocRequestedClaim(
+                                docType = req.docType,
+                                namespaceName = namespace,
+                                dataElementName = name,
+                                intentToRetain = retain
+                            )
+                        }
+                    }
+
+                    val claim = requestedClaims.single()
+
+                    val predicates =
+                        zkSystem.verifyProofAndGetPredicates(
+                            zkDocument = zkDocument,
+                            zkSystemSpec = zkSystemSpec,
+                            requestedClaims = requestedClaims,
+                            sessionTranscript = sessionTranscript,
+                            atTime = now,
+                            maxTimestampDrift = 5.minutes
+                        )
+
+                    require(
+                        predicates == listOf(
+                            VerifiedMdocPredicate(
+                                docType = claim.docType,
+                                namespaceName = claim.namespaceName,
+                                dataElementName = claim.dataElementName
+                            )
+                        )
+                    )
+
+                    predicates
+
+                } else {
+
+                    // Existing Longfellow verification path.
+                    zkSystem.verifyProof(
+                        zkDocument = zkDocument,
+                        zkSystemSpec = zkSystemSpec,
+                        sessionTranscript = sessionTranscript,
+                        atTime = now,
+                    )
+
+                    emptyList<VerifiedMdocPredicate>()
+                }
 
             val dt = documentTypeRepository?.getDocumentTypeForMdoc(zkDocument.documentData.docType)
 
@@ -1803,8 +1898,8 @@ object VerificationUtil {
                     vpTokenIdentifier = vpTokenIdentifier,
                     transactionData = listOf(),  // No transactions for ZKP
                     zkSystemSpecId = zkDocument.documentData.zkSystemSpecId,
-                    verifiedDobPredicates = verifiedDobPredicates,
                     docRequestIds = zkDocument.docRequestIds,
+                    verifiedPredicates = verifiedPredicates,
                 )
             )
         }

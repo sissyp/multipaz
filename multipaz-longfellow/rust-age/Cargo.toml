@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "multipaz-longfellow-age-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "zkp_age"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+mdoc-zk-runtime = { path = "/home/papathanasiou/longfellow-dob-only/rust/applications/mdoc_zk/runtime" }
+runtime-random = { path = "/home/papathanasiou/longfellow-dob-only/rust/runtime/random" }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

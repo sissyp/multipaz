@@ -63,6 +63,9 @@ sealed class Claim(
                 put("namespaceName", namespaceName)
                 put("dataElementName", dataElementName)
                 put("value", value)
+                if (pendingZkPredicate) {
+                    put("pendingZkPredicate", true)
+                }
             }
         }
     }
@@ -121,13 +124,20 @@ sealed class Claim(
                         ?.namespaces[namespaceName]
                         ?.dataElements[dataElementName]
                         ?.attribute
+                    val pendingZkPredicate =
+                        dataItem.getOrNull("pendingZkPredicate")
+                            ?.asBoolean ?: false
+
                     return MdocClaim(
                         displayName = displayName,
-                        attribute = attribute,
+                        attribute =
+                            if (pendingZkPredicate) null
+                            else attribute,
                         docType = docType,
                         namespaceName = namespaceName,
                         dataElementName = dataElementName,
-                        value = dataItem["value"]
+                        value = dataItem["value"],
+                        pendingZkPredicate = pendingZkPredicate
                     )
                 }
                 else -> throw IllegalStateException("Unexpected type")
@@ -186,6 +196,9 @@ private fun mdocFindMatchingClaimValue(
     }
     for (credentialClaim in claims) {
         credentialClaim as MdocClaim
+        if (credentialClaim.pendingZkPredicate) {
+            continue
+        }
         if (credentialClaim.namespaceName == requestedClaim.namespaceName &&
             credentialClaim.dataElementName == requestedClaim.dataElementName) {
             return credentialClaim.filterValueMatch(requestedClaim.values) as MdocClaim?

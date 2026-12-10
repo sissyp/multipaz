@@ -1,5 +1,7 @@
 package org.multipaz.mdoc.request
 
+import org.multipaz.mdoc.zkp.ZkProofInputProvider
+
 import kotlinx.io.bytestring.ByteString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -1176,6 +1178,77 @@ data class DeviceRequest private constructor(
 
         val claimsInCredential = cred.getClaims(documentTypeRepository = presentmentSource.documentTypeRepository)
 
+        // Private-input ZK systems match credentials against
+        // their required witnesses, not disclosed claims.
+
+        val offeredZkSpecs =
+            docRequest.docRequestInfo?.zkRequest
+                ?.systemSpecs.orEmpty()
+
+        val privateInputSpecs =
+            offeredZkSpecs.filter { spec ->
+                presentmentSource.zkSystemRepository
+                    ?.lookup(spec.system) is ZkProofInputProvider
+            }
+
+        val privateInputSpec =
+            privateInputSpecs.singleOrNull()
+
+        val privateInputSystem =
+            privateInputSpec?.let { spec ->
+                presentmentSource.zkSystemRepository
+                    ?.lookup(spec.system)
+            }
+
+        val privateInputProvider =
+            privateInputSystem as? ZkProofInputProvider
+
+        if (privateInputSpecs.isNotEmpty()) {
+            val mandatoryZk =
+                docRequest.docRequestInfo?.zkRequest
+                    ?.zkRequired == true ||
+                docRequest.docRequestInfo?.docFormat ==
+                    "mso_mdoc_zk"
+
+            // Initial private-predicate integration:
+            // one claim, one system, no disclosure alternatives.
+
+            if (
+                !mandatoryZk ||
+                offeredZkSpecs.size != 1 ||
+                privateInputProvider == null ||
+                version.mdocVersionCompareTo("1.1") < 0 ||
+                docRequest.nameSpaces.values.sumOf {
+                    it.size
+                } != 1 ||
+                !docRequest.docRequestInfo
+                    ?.alternativeDataElements.isNullOrEmpty()
+            ) {
+                return ClaimMatchResult(
+                    null,
+                    "Unsupported private-input ZK request"
+                )
+            }
+        }
+
+        fun privateInputsAvailable(
+            candidate: Credential,
+            inputs: List<MdocRequestedClaim>
+        ): Boolean =
+            candidate is MdocCredential &&
+                inputs.isNotEmpty() &&
+                inputs.all { input ->
+                    candidate.docType == input.docType &&
+                    !input.intentToRetain &&
+                    input.values == null &&
+                    candidate.issuerNamespaces.data[
+                        input.namespaceName
+                    ]?.containsKey(
+                        input.dataElementName
+                    ) == true
+                }
+
+
         // 1. Build Logical Requirements
         // Each requested element in 'nameSpaces' creates a requirement.
         // A requirement has a list of Options. Option 0 is the base request.
@@ -1366,7 +1439,11 @@ data class DeviceRequest private constructor(
             }
         }
 
-        if (missingElements.isNotEmpty()) {
+        // Private-input ZK requests are checked against their
+        // required witnesses during permutation matching.
+        if (missingElements.isNotEmpty() &&
+            privateInputProvider == null
+        ) {
             val reason = if (transactionFailureReason != null && missingElements.size == 1) {
                 transactionFailureReason
             } else if (missingElements.size == 1) {
@@ -1417,7 +1494,69 @@ data class DeviceRequest private constructor(
             var chv1Matched = false
             var mdlAgeOverInPermutation = 0
 
+            val privateProofClaims =
+                if (privateInputProvider != null) {
+
+                    val spec =
+                        checkNotNull(privateInputSpec)
+
+                    val matchingSpec =
+                        checkNotNull(privateInputSystem)
+                            .getMatchingSystemSpec(
+                                listOf(spec),
+                                requestedClaims
+                            )
+
+                    if (matchingSpec != spec) {
+                        failedOnlyBecauseOfZk = true
+                        continue
+                    }
+
+                    val inputs =
+                        privateInputProvider
+                            .getPrivateProofInputClaims(
+                                spec,
+                                requestedClaims
+                            )
+
+                    if (!privateInputsAvailable(cred, inputs)) {
+                        continue
+                    }
+
+                    inputs
+
+                } else {
+                    null
+                }
+
+
             for (reqClaim in requestedClaims) {
+
+                if (privateProofClaims != null) {
+
+                    // This is a consent placeholder, not a
+                    // credential value or a verified predicate.
+
+                    matchingClaimValues[reqClaim] = MdocClaim(
+                        displayName =
+                            reqClaim.dataElementName +
+                            " (ZK proof requested)",
+                        attribute = null,
+                        docType = reqClaim.docType,
+                        namespaceName = reqClaim.namespaceName,
+                        dataElementName =
+                            reqClaim.dataElementName,
+                        value = org.multipaz.cbor.Cbor.decode(
+                            byteArrayOf(0xf6.toByte())
+                        ),
+                        pendingZkPredicate = true
+                    )
+
+                    requestedClaimsRemapped.add(reqClaim)
+
+                    continue
+                }
+
                 if (reqClaim.namespaceName == ISO_18013_TRANSACTION_DATA_NAMESPACE) {
                     val applicableTx = findApplicableTransaction(
                         cred = cred,
@@ -1487,11 +1626,25 @@ data class DeviceRequest private constructor(
                 val selectedCred = presentmentSource.selectCredential(
                     document = cred.document,
                     requestedClaims = requestedClaimsRemapped,
-                    keyAgreementPossible = keyAgreementPossible,
+                    keyAgreementPossible =
+                        if (privateProofClaims != null)
+                            emptyList()
+                        else
+                            keyAgreementPossible,
                     credential = cred,
                     keyBindingRequired = keyBindingRequired,
                 )
                 if (selectedCred != null) {
+
+                    if (privateProofClaims != null &&
+                        !privateInputsAvailable(
+                            selectedCred,
+                            privateProofClaims
+                        )
+                    ) {
+                        continue
+                    }
+
                     val faceMatchingMode = getFaceMatchingMode(selectedCred)
                     val faceMatchNeeded = when (faceMatchingMode) {
                         FaceMatchingMode.NEVER -> false

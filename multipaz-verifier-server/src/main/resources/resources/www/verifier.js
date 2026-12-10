@@ -1250,3 +1250,105 @@ async function callServer(command, params) {
     )
     return await response.json()
 }
+
+// Experimental native Longfellow V9 verification.
+
+async function requestNativeAgeV9() {
+
+    const threshold = Number(
+        document.getElementById("native-v9-threshold").value
+    )
+
+    if (!Number.isInteger(threshold) ||
+        threshold < 1 || threshold > 120) {
+        alert("Enter an integer between 1 and 120")
+        return
+    }
+
+    try {
+
+        const response = await callServer(
+            'annexABegin',
+            {
+                format: "mdoc",
+                docType: "org.iso.18013.5.1.mDL",
+                requestId: "native-age-v9-" + threshold,
+                rawDcql: "",
+                multiDocumentRequestId: "",
+                protocol: "uri_scheme_annex_a",
+                origin: location.origin,
+                host: location.host,
+                issuerIdentifiers: "",
+                deviceRequestVersion: "1.1",
+                uniqueDocSetRequired: true
+            }
+        )
+
+        if (!response.uri || !response.sessionId) {
+            throw new Error(
+                response.error || "Invalid verifier response"
+            )
+        }
+
+        window.location = response.uri
+
+        const result = await callServer(
+            'annexAGetData',
+            {
+                sessionId: response.sessionId
+            }
+        )
+
+        showResponse(result)
+
+    } catch (e) {
+        alert("Native V9 verification failed: " + e)
+    }
+}
+
+function installNativeV9Controls() {
+
+    const panel = document.createElement("section")
+
+    panel.style.padding = "20px"
+    panel.style.margin = "16px"
+    panel.style.border = "1px solid #888"
+    panel.style.borderRadius = "8px"
+
+    panel.innerHTML = `
+        <h2>Native Longfellow V9 (Experimental)</h2>
+
+        <label for="native-v9-threshold">
+            Minimum age:
+        </label>
+
+        <input
+            id="native-v9-threshold"
+            type="number"
+            min="1"
+            max="120"
+            step="1"
+            value="40"
+        >
+
+        <button type="button" onclick="requestNativeAgeV9()">
+            Request ZK age proof
+        </button>
+
+        <p>
+            Mandatory native V9 proof.
+            Date of birth remains private.
+        </p>
+    `
+
+    document.body.prepend(panel)
+}
+
+if (document.readyState === "loading") {
+    document.addEventListener(
+        "DOMContentLoaded",
+        installNativeV9Controls
+    )
+} else {
+    installNativeV9Controls()
+}

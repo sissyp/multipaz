@@ -212,6 +212,10 @@ kotlin {
 }
 
 android {
+    sourceSets.getByName("main").jniLibs.srcDir(
+        "src/androidMain/jniLibs"
+    )
+
     namespace = "org.multipaz.mdoc.zkp.longfellow"
     compileSdk {
         version = release(libs.versions.android.compileSdk.get().toInt()) {

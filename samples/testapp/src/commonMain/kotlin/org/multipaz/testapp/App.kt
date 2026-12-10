@@ -99,6 +99,7 @@ import org.multipaz.eventlogger.SimpleEventLogger
 import org.multipaz.mdoc.util.MdocUtil
 import org.multipaz.mdoc.zkp.ZkSystemRepository
 import org.multipaz.mdoc.zkp.longfellow.LongfellowZkSystem
+import org.multipaz.mdoc.zkp.longfellow.agepredicate.AgePredicateWallet
 import org.multipaz.mpzpass.MpzPass
 import org.multipaz.nfc.ExternalNfcReaderStore
 import org.multipaz.presentment.PresentmentSource
@@ -542,6 +543,16 @@ class App private constructor (val promptModel: PromptModel) {
         longfellowSystem.addDefaultCircuits()
         zkSystemRepository = ZkSystemRepository().apply {
             add(longfellowSystem)
+
+            val ageSystem =
+                AgePredicateWallet.createHolderSystemOrNull()
+
+            if (ageSystem != null) {
+                add(ageSystem)
+                println("Native V9 age predicate system registered")
+            } else {
+                println("Native V9 age predicate system unavailable")
+            }
         }
     }
 

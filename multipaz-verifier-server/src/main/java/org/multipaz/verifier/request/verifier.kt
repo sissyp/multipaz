@@ -62,6 +62,12 @@ import org.multipaz.mdoc.engagement.DeviceEngagement
 import org.multipaz.mdoc.engagement.buildDeviceEngagement
 import org.multipaz.mdoc.request.DeviceRequest
 import org.multipaz.mdoc.request.buildDeviceRequestFromDcql
+import org.multipaz.mdoc.request.buildDeviceRequest
+import org.multipaz.mdoc.request.DeviceRequestInfo
+import org.multipaz.mdoc.request.DocRequestInfo
+import org.multipaz.mdoc.request.DocumentSet
+import org.multipaz.mdoc.request.UseCase
+import org.multipaz.mdoc.request.ZkRequest
 import org.multipaz.mdoc.response.DeviceResponse
 import org.multipaz.mdoc.role.MdocRole
 import org.multipaz.mdoc.sessionencryption.SessionEncryption
@@ -249,6 +255,9 @@ data class Session(
     var readerEngagementEncodedBase64: String? = null,
     var annexAMessageCounter: Int = 0,
     var annexADeviceEngagementEncodedBase64: String? = null,
+    var nativeAgeV9Status: String? = null,
+    var nativeAgeV9Element: String? = null,
+    var nativeAgeV9ReferenceDate: String? = null,
 ) : AutoCloseable {
     override fun close() {
         encryptionKey.close()
@@ -731,15 +740,29 @@ private suspend fun handleAnnexAGetData(
             ?: throw InvalidRequestException("No session for sessionId ${request.sessionId}")
         val done = Session.fromCbor(encodedSession.toByteArray()).use { session ->
             val timeWaiting = Clock.System.now() - requestStartedAt
-            if (timeWaiting > 30.seconds) {
+            val pollingTimeout =
+                if (session.requestId.startsWith("native-age-v9-"))
+                    150.seconds
+                else
+                    30.seconds
+
+            if (timeWaiting > pollingTimeout) {
                 throw IllegalStateException("Timed out waiting for response")
             }
-            if (session.deviceResponses.isEmpty()) {
+            if (session.nativeAgeV9Status == "pending") {
                 return@use false
             }
-            val deviceResponse = session.deviceResponses.first()
-            if (deviceResponse.isEmpty()) {
-                throw IllegalStateException("Something went wrong")
+
+            if (session.nativeAgeV9Status == null) {
+                if (session.deviceResponses.isEmpty()) {
+                    return@use false
+                }
+
+                val deviceResponse = session.deviceResponses.first()
+
+                if (deviceResponse.isEmpty()) {
+                    throw IllegalStateException("Something went wrong")
+                }
             }
 
             val pages = mutableListOf<ResultPage>()
@@ -1016,6 +1039,27 @@ private suspend fun handleAnnexABegin(
         else -> throw InvalidRequestException("Unknown protocol '$request.protocol'")
     }
 
+    val nativeAgeThreshold =
+        NativeAgeV9Sessions.thresholdFor(request.requestId)
+
+    if (nativeAgeThreshold != null) {
+        require(protocol == Protocol.URI_SCHEME_ANNEX_A)
+        require(request.format == "mdoc")
+        require(request.docType == "org.iso.18013.5.1.mDL")
+        require(request.rawDcql.isBlank())
+        require(request.multiDocumentRequestId.isBlank())
+        require(request.uniqueDocSetRequired)
+        require(
+            parseIssuerIdentifiers(
+                request.issuerIdentifiers
+            ).isEmpty()
+        )
+        require(
+            request.deviceRequestVersion == null ||
+                request.deviceRequestVersion == "1.1"
+        )
+    }
+
     val baseUrl = BackendEnvironment.getBaseUrl()
     val sessionId = UUID.randomUUID().toString()
     val requestUri = baseUrl + "/verifier/annexARequest?sessionId=${sessionId}"
@@ -1077,6 +1121,18 @@ private suspend fun handleAnnexARequest(
 ) {
     val sessionId = call.request.queryParameters["sessionId"]
         ?: throw InvalidRequestException("No session parameter")
+
+    NativeAgeV9Sessions.withSessionLock(sessionId) {
+        handleAnnexARequestInternal(call, requestData)
+    }
+}
+
+private suspend fun handleAnnexARequestInternal(
+    call: ApplicationCall,
+    requestData: ByteArray
+) {
+    val sessionId = call.request.queryParameters["sessionId"]
+        ?: throw InvalidRequestException("No session parameter")
     val verifierSessionTable = BackendEnvironment.getTable(verifierSessionTableSpec)
     val encodedSession = verifierSessionTable.get(sessionId)
         ?: throw InvalidRequestException("No session for sessionId $sessionId")
@@ -1117,7 +1173,81 @@ private suspend fun handleAnnexARequest(
 
             val readerAuthKey = getReaderIdentity()
 
-            val deviceRequest = AnnexACalcRequest(
+            val nativeAgeThreshold =
+                NativeAgeV9Sessions.thresholdFor(
+                    session.requestId
+                )
+
+            val deviceRequest = if (nativeAgeThreshold != null) {
+
+                require(session.protocol == Protocol.URI_SCHEME_ANNEX_A)
+                require(session.requestFormat == "mdoc")
+
+                require(
+                    session.requestDocType ==
+                        "org.iso.18013.5.1.mDL"
+                )
+
+                require(session.rawDcql.isBlank())
+                require(session.multiDocumentRequestId.isBlank())
+                require(session.issuerIdentifiers.isEmpty())
+                require(session.uniqueDocSetRequired)
+                require(!session.multiple)
+
+                require(
+                    session.deviceRequestVersion == null ||
+                        session.deviceRequestVersion == "1.1"
+                )
+
+                val verifier = NativeAgeV9Sessions.create(
+                    sessionId = sessionId,
+                    threshold = nativeAgeThreshold,
+                    transcript = sessionTranscript
+                )
+
+                session.nativeAgeV9Status = "pending"
+                session.nativeAgeV9Element = verifier.elementName
+                session.nativeAgeV9ReferenceDate =
+                    verifier.referenceDate
+
+                buildDeviceRequest(
+                    version = "1.1",
+                    sessionTranscript = sessionTranscript,
+                    deviceRequestInfo = DeviceRequestInfo.fromValues(
+                        useCases = listOf(
+                            UseCase(
+                                mandatory = true,
+                                documentSets = listOf(
+                                    DocumentSet(listOf(0))
+                                ),
+                                purposeHints = emptyMap()
+                            )
+                        )
+                    )
+                ) {
+                    addDocRequest(
+                        docType = "org.iso.18013.5.1.mDL",
+                        nameSpaces = mapOf(
+                            "org.iso.18013.5.1" to mapOf(
+                                verifier.elementName to false
+                            )
+                        ),
+                        docRequestInfo = DocRequestInfo(
+                            zkRequest = ZkRequest(
+                                listOf(verifier.specification),
+                                zkRequired = true
+                            )
+                        )
+                    )
+
+                    addReaderAuthAll(
+                        readerKey = readerAuthKey
+                    )
+                }
+
+            } else {
+
+                AnnexACalcRequest(
                 requestFormat = session.requestFormat,
                 requestDocType = session.requestDocType,
                 requestId = session.requestId,
@@ -1129,6 +1259,8 @@ private suspend fun handleAnnexARequest(
                 deviceRequestVersion = session.deviceRequestVersion,
                 uniqueDocSetRequired = session.uniqueDocSetRequired,
             )
+            }
+
             val encodedDeviceRequest = Cbor.encode(deviceRequest.toDataItem())
             session.deviceRequest = encodedDeviceRequest
 
@@ -1144,6 +1276,16 @@ private suspend fun handleAnnexARequest(
                 statusCode = null
             )
             session.annexAMessageCounter += 1
+
+            if (session.nativeAgeV9Status != null) {
+                verifierSessionTable.update(
+                    key = sessionId,
+                    data = ByteString(session.toCbor()),
+                    expiration = Clock.System.now() +
+                        SESSION_EXPIRATION_INTERVAL
+                )
+            }
+
             call.respondBytes(
                 bytes = sessionDataMessage,
                 contentType = ContentType.Application.Cbor
@@ -1189,7 +1331,65 @@ private suspend fun handleAnnexARequest(
             val (sessionDataMessage, statusCode) = sessionEncryption.decryptMessage(
                 messageData = requestData
             )
-            if (sessionDataMessage != null) {
+            if (session.nativeAgeV9Status != null) {
+
+                try {
+                    require(session.nativeAgeV9Status == "pending")
+
+                    val verifier = NativeAgeV9Sessions.consume(
+                        sessionId
+                    )
+
+                    val responseBytes = requireNotNull(
+                        sessionDataMessage
+                    )
+
+                    require(responseBytes.size <= 16 * 1024 * 1024)
+
+                    val originalRequest =
+                        DeviceRequest.fromDataItem(
+                            Cbor.decode(
+                                requireNotNull(session.deviceRequest)
+                            )
+                        )
+
+                    val verified = verifier.verify(
+                        response = Cbor.decode(responseBytes),
+                        originalRequest = originalRequest,
+                        documentTypeRepository = documentTypeRepo,
+                        trustManager = getIssuerTrustManager()
+                    )
+
+                    require(
+                        verified.verifiedPredicates
+                            .single().dataElementName ==
+                            session.nativeAgeV9Element
+                    )
+
+                    session.nativeAgeV9Status = "verified"
+
+                    Logger.i(
+                        TAG,
+                        "Native V9 age predicate verified"
+                    )
+
+                } catch (e: Exception) {
+
+                    if (e is CancellationException) throw e
+
+                    session.nativeAgeV9Status = "rejected"
+
+                    Logger.e(
+                        TAG,
+                        "Native V9 verification rejected: " +
+                            e::class.simpleName
+                    )
+                }
+
+                // Do not store or render unverified attributes.
+                // Persist only the verification result.
+
+            } else if (sessionDataMessage != null) {
                 session.deviceResponses.add(sessionDataMessage)
             } else if (statusCode != null) {
                 Logger.e(TAG, "Unexpected status code $statusCode")
@@ -1209,6 +1409,16 @@ private suspend fun handleAnnexARequest(
                 statusCode = Constants.SESSION_DATA_STATUS_SESSION_TERMINATION
             )
             session.annexAMessageCounter += 1
+
+            if (session.nativeAgeV9Status != null) {
+                verifierSessionTable.update(
+                    key = sessionId,
+                    data = ByteString(session.toCbor()),
+                    expiration = Clock.System.now() +
+                        SESSION_EXPIRATION_INTERVAL
+                )
+            }
+
             call.respondBytes(
                 bytes = replySessionDataMessage,
                 contentType = ContentType.Application.Cbor
@@ -1222,6 +1432,16 @@ private suspend fun handleAnnexARequest(
                 }
             )
             session.annexAMessageCounter += 1
+
+            if (session.nativeAgeV9Status != null) {
+                verifierSessionTable.update(
+                    key = sessionId,
+                    data = ByteString(session.toCbor()),
+                    expiration = Clock.System.now() +
+                        SESSION_EXPIRATION_INTERVAL
+                )
+            }
+
             call.respondBytes(
                 bytes = replySessionDataMessage,
                 contentType = ContentType.Application.Cbor
@@ -1601,6 +1821,57 @@ private suspend fun handleGetDataMdoc(
     session: Session,
     dcProtocol: String?,
 ): List<ResultPage> {
+
+    if (session.nativeAgeV9Status != null) {
+
+        val lines = mutableListOf<ResultLine>()
+
+        lines.add(ResultLine("ZK System", "Native Longfellow V9"))
+
+        if (session.nativeAgeV9Status == "verified") {
+
+            lines.add(ResultLine("ZK proof", "Verified"))
+            lines.add(ResultLine("Issuer trust", "Validated"))
+
+            lines.add(
+                ResultLine(
+                    checkNotNull(session.nativeAgeV9Element),
+                    "true"
+                )
+            )
+
+            lines.add(
+                ResultLine(
+                    "Reference date (UTC)",
+                    checkNotNull(
+                        session.nativeAgeV9ReferenceDate
+                    )
+                )
+            )
+
+            lines.add(
+                ResultLine(
+                    "Disclosed personal attributes",
+                    "None"
+                )
+            )
+
+        } else {
+
+            lines.add(
+                ResultLine(
+                    "ZK verification",
+                    if (session.nativeAgeV9Status == "pending")
+                        "Pending"
+                    else
+                        "Rejected"
+                )
+            )
+        }
+
+        return listOf(ResultPage(lines))
+    }
+
     val pages = mutableListOf<ResultPage>()
 
     val trustManager = getIssuerTrustManager()

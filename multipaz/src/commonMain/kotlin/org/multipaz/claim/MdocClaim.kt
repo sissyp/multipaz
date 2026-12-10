@@ -31,9 +31,26 @@ data class MdocClaim(
     val namespaceName: String,
     val dataElementName: String,
     val value: DataItem,
+    val pendingZkPredicate: Boolean = false,
 ) : Claim(displayName, attribute) {
 
+    init {
+        if (pendingZkPredicate) {
+            require(attribute == null)
+            require(
+                value == Cbor.decode(
+                    byteArrayOf(0xf6.toByte())
+                )
+            ) {
+                "Pending ZK predicates must not contain a claim value"
+            }
+        }
+    }
+
     override fun render(timeZone: TimeZone): String {
+        if (pendingZkPredicate) {
+            return "ZK proof requested (not yet verified)"
+        }
         val str = try {
             if (attribute == null) {
                 Cbor.toDiagnostics(

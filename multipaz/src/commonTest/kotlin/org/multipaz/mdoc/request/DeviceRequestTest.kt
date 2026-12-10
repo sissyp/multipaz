@@ -3058,6 +3058,11 @@ class DeviceRequestTest {
         assertFailsWith<Iso18015ResponseException> {
             zkRequiredReq.execute(presentmentSource = harness.presentmentSource)
         }
+
+        testPrivateInputCredentialMatching(
+            request = zkRequiredReq,
+            spec = noParamsSpec
+        )
     }
 
     @Test
